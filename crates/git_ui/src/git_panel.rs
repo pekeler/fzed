@@ -12799,9 +12799,24 @@ mod tests {
         });
         cx.run_until_parked();
 
-        assert_editor_opened_with_path(&workspace, Path::new("tracked"), &mut cx);
         workspace.read_with(&cx, |workspace, cx| {
             assert_eq!(workspace.items_of_type::<Editor>(cx).count(), 2);
+            // Files load concurrently, so editor creation order is not guaranteed.
+            let opened_paths = workspace
+                .items_of_type::<Editor>(cx)
+                .filter_map(|editor| {
+                    let buffer = editor.read(cx).active_buffer(cx)?;
+                    let file = buffer.read(cx).file()?.clone();
+                    Some(file.path().as_ref().as_std_path().to_path_buf())
+                })
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                opened_paths,
+                HashSet::from_iter([
+                    Path::new("second").to_path_buf(),
+                    Path::new("tracked").to_path_buf(),
+                ])
+            );
         });
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
