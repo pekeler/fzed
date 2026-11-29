@@ -467,7 +467,7 @@ impl language::File for IndexTextFile {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum GitAccess {
     /// Either:
     /// - the user owns `.git`
@@ -480,6 +480,8 @@ pub enum GitAccess {
     /// - the directory is not marked as safe (git config safe.directory)
     /// - the user does not have OS-level read permissions to `.git`
     No,
+
+    FailedToOpen(String),
 }
 
 enum GitStoreState {
@@ -11661,18 +11663,24 @@ impl Repository {
         ids
     }
 
-    pub fn access(&mut self, _cx: &App) -> oneshot::Receiver<GitAccess> {
-        self.send_job("access", None, move |git_repo, _cx| async move {
-            match git_repo {
+    pub fn access(&self, cx: &App) -> Task<GitAccess> {
+        let repository_state = self.repository_state.clone();
+        let kind = self.kind();
+        // Opening failures stop the job worker, so access checks must bypass its queue.
+        cx.background_spawn(async move {
+            match repository_state.await {
                 // TODO: Correctly handle remote repositories, where the user
                 // that's running the Zed remote may not own the `.git/`
                 // directory. For now we just return `GitAccess::Yes` so that
                 // remoting continues working as expected.
-                RepositoryState::Remote(..) => GitAccess::Yes,
-                RepositoryState::Local(state) => match state.backend.check_access().await {
+                Ok(RepositoryState::Remote(..)) => GitAccess::Yes,
+                Ok(RepositoryState::Local(state)) => match state.backend.check_access().await {
                     Ok(_) => GitAccess::Yes,
+                    Err(error) if kind.is_fossil() => GitAccess::FailedToOpen(format!("{error:#}")),
                     Err(_) => GitAccess::No,
                 },
+                Err(error) if kind.is_fossil() => GitAccess::FailedToOpen(error),
+                Err(_) => GitAccess::No,
             }
         })
     }
@@ -12459,6 +12467,49 @@ mod tests {
         fn has_wsl_interop(&self) -> bool {
             false
         }
+    }
+
+    #[gpui::test]
+    async fn test_fossil_access_after_repository_open_failure(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project_root = Path::new(util::path!("/project"));
+        fs.insert_tree(project_root, json!({ ".git": {} })).await;
+        let project = Project::test(fs, [project_root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository = project
+            .read_with(cx, |project, cx| project.active_repository(cx))
+            .expect("repository should be detected");
+
+        assert!(matches!(
+            repository
+                .update(cx, |repository, cx| repository.access(cx))
+                .await,
+            GitAccess::Yes
+        ));
+
+        let error = git::fossil::FOSSIL_BINARY_NOT_FOUND_MESSAGE;
+        repository.update(cx, |repository, _| {
+            repository._worker_task = Task::ready(());
+            repository.repository_state = Task::ready(Err(error.to_owned())).shared();
+            repository.snapshot.kind = RepositoryKind::Fossil;
+        });
+        let access = repository
+            .update(cx, |repository, cx| repository.access(cx))
+            .await;
+        assert!(matches!(access, GitAccess::FailedToOpen(message) if message == error));
+
+        repository.update(cx, |repository, _| {
+            repository.snapshot.kind = RepositoryKind::Git;
+        });
+        assert!(matches!(
+            repository
+                .update(cx, |repository, cx| repository.access(cx))
+                .await,
+            GitAccess::No
+        ));
     }
 
     #[gpui::test]

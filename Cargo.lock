@@ -22513,7 +22513,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.30.2-fzed.1"
+version = "1.30.2-fzed.2"
 dependencies = [
  "acp_thread",
  "acp_tools",

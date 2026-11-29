@@ -32,7 +32,6 @@ use editor::{Editor, EditorElement, EditorMode, MultiBuffer, MultiBufferOffset, 
 use editor::{EditorStyle, RewrapOptions};
 use file_icons::FileIcons;
 use futures::StreamExt as _;
-use futures::channel::oneshot::Canceled;
 use git::Oid;
 use git::commit::ParsedCommitMessage;
 use git::repository::{
@@ -6829,22 +6828,11 @@ impl GitPanel {
                 let access = active_repo.update(cx, |active_repo, cx| active_repo.access(cx));
 
                 cx.spawn_in(window, async move |git_panel, cx| {
-                    // When the user does not own the `.git` folder, the
-                    // `GitStore.spawn_local_git_worker` will fail to create the
-                    // receiver for Git jobs, so this access check will be
-                    // cancelled.
-                    //
-                    // We assume `GitAccess::No` on cancellation. I believe this is
-                    // imprecise, other failures could also cause cancellation, but
-                    // the consequence is just showing the "unsafe repo" UI, which
-                    // seems acceptable for this edge case.
-                    let access = match access.await {
-                        Ok(access) => access,
-                        Err(Canceled) => GitAccess::No,
-                    };
+                    let access = access.await;
 
-                    git_panel.update(cx, |this, _cx| {
+                    git_panel.update(cx, |this, cx| {
                         this.git_access = Some(access);
+                        cx.notify();
                     })
                 })
                 .detach_and_log_err(cx);
@@ -8268,7 +8256,10 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        if matches!(self.git_access, Some(GitAccess::No)) {
+        if matches!(
+            self.git_access,
+            Some(GitAccess::No | GitAccess::FailedToOpen(_))
+        ) {
             return None;
         }
 
@@ -9592,8 +9583,14 @@ impl GitPanel {
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = match (self.git_access, &self.active_repository) {
+        let content = match (&self.git_access, &self.active_repository) {
             (Some(GitAccess::No), Some(repository)) => self.render_unsafe_repo_ui(repository, cx),
+            (Some(GitAccess::FailedToOpen(error)), Some(_)) => v_flex()
+                .px_4()
+                .gap_1()
+                .child(Label::new("Unable to open Fossil repository").color(Color::Muted))
+                .child(Label::new(error.clone()).color(Color::Muted))
+                .into_any_element(),
             (_, None) => self.render_uninitialized_ui(cx),
             (_, Some(_)) if self.is_branch_mode() => self.render_no_branch_changes_ui(cx),
             (_, Some(_)) => self.render_no_changes_ui(cx),
