@@ -468,7 +468,11 @@ impl GitRepository for FossilRepository {
                         most_recent_commit: current_commit,
                     });
                 }
-                Ok(BranchesScanResult::from(branches))
+                Ok(BranchesScanResult {
+                    branches,
+                    error: None,
+                    remote_default_branch: None,
+                })
             })
             .boxed()
     }

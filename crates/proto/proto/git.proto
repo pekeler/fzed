@@ -149,6 +149,7 @@ message UpdateRepository {
   repeated string fossil_included_paths = 22;
   optional FossilSyncState fossil_sync_state = 23;
   optional string branch_list_error = 24;
+  optional string remote_default_branch = 25;
 }
 
 message RemoveRepository {
