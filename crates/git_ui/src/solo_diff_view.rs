@@ -1156,16 +1156,30 @@ mod tests {
         let view = cx
             .update(|window, cx| {
                 SoloDiffView::open_or_focus(
-                    entry,
+                    entry.clone(),
                     repository.clone(),
                     DiffBase::Staged,
-                    workspace,
+                    workspace.clone(),
                     window,
                     cx,
                 )
             })
             .await
             .expect("open Fossil diff");
+        let reopened = cx
+            .update(|window, cx| {
+                SoloDiffView::open_or_focus(
+                    entry,
+                    repository.clone(),
+                    DiffBase::Index,
+                    workspace,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("reopen Fossil diff");
+        assert_eq!(view.entity_id(), reopened.entity_id());
         view.read_with(cx, |view, cx| {
             assert_eq!(view.diff_base, DiffBase::Head);
             assert_eq!(

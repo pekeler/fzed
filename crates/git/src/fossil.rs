@@ -205,13 +205,9 @@ impl GitRepository for FossilRepository {
         self.executor
             .spawn(async move {
                 fossil
-                    .run_raw(&[
-                        OsString::from("cat"),
-                        path.as_std_path().as_os_str().to_owned(),
-                    ])
+                    .cat_at_revision("HEAD", path.as_unix_str())
                     .await
                     .ok()
-                    .map(String::into_bytes)
             })
             .boxed()
     }
@@ -347,21 +343,30 @@ impl GitRepository for FossilRepository {
                     let Some((source, path)) = revision.split_once(':') else {
                         return Err(anyhow!("invalid revision path: {revision}"));
                     };
-                    match source {
-                        "" => contents.push(None),
-                        "HEAD" => contents.push(
-                            fossil
-                                .run_raw(&[OsString::from("cat"), OsString::from(path)])
-                                .await
-                                .ok()
-                                .map(String::into_bytes),
-                        ),
-                        _ => return Err(anyhow!("unsupported Fossil revision: {source}")),
+                    if source.is_empty() {
+                        contents.push(None);
+                    } else {
+                        contents.push(fossil.cat_at_revision(source, path).await.ok());
                     }
                 }
                 Ok(contents)
             })
             .boxed()
+    }
+
+    fn load_textconv_revision(&self, revision: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        let fossil = self.fossil_binary();
+        async move {
+            let (source, path) = revision
+                .split_once(':')
+                .context("invalid Fossil revision path")?;
+            fossil.cat_at_revision(source, path).await
+        }
+        .boxed()
+    }
+
+    fn has_filter_or_ident_attribute(&self, _path: RepoPath) -> BoxFuture<'_, Result<bool>> {
+        async { Ok(false) }.boxed()
     }
 
     fn merge_message(&self) -> BoxFuture<'_, Option<String>> {
@@ -905,12 +910,17 @@ impl GitRepository for FossilRepository {
         self.executor
             .spawn(async move {
                 let output = fossil
-                    .run_raw(&[
-                        OsString::from("blame"),
-                        path.as_std_path().as_os_str().to_owned(),
-                    ])
+                    .checked_output(
+                        &[
+                            OsString::from("blame"),
+                            OsString::from("--"),
+                            path.as_std_path().as_os_str().to_owned(),
+                        ],
+                        None,
+                    )
                     .await?;
-                fossil_blame_from_output(&fossil, &path, &output).await
+                fossil_blame_from_output(&fossil, &path, &String::from_utf8_lossy(&output.stdout))
+                    .await
             })
             .boxed()
     }
@@ -920,14 +930,19 @@ impl GitRepository for FossilRepository {
         self.executor
             .spawn(async move {
                 let output = fossil
-                    .run_raw(&[
-                        OsString::from("blame"),
-                        OsString::from("-r"),
-                        OsString::from(revision.to_string()),
-                        path.as_std_path().as_os_str().to_owned(),
-                    ])
+                    .checked_output(
+                        &[
+                            OsString::from("blame"),
+                            OsString::from("-r"),
+                            OsString::from(revision.to_string()),
+                            OsString::from("--"),
+                            path.as_std_path().as_os_str().to_owned(),
+                        ],
+                        None,
+                    )
                     .await?;
-                fossil_blame_from_output(&fossil, &path, &output).await
+                fossil_blame_from_output(&fossil, &path, &String::from_utf8_lossy(&output.stdout))
+                    .await
             })
             .boxed()
     }
@@ -2830,6 +2845,18 @@ impl FossilBinary {
         command
     }
 
+    async fn cat_at_revision(&self, revision: &str, path: &str) -> Result<Vec<u8>> {
+        let revision = if revision == "HEAD" {
+            "current"
+        } else {
+            revision
+        };
+        Ok(self
+            .checked_output(&["cat", "-r", revision, "--", path], None)
+            .await?
+            .stdout)
+    }
+
     async fn checkin_id(&self, revision: &str) -> Result<Oid> {
         let name = if revision == "HEAD" {
             "current".to_owned()
@@ -3905,12 +3932,15 @@ mod tests {
         std::fs::write(checkout.join("no-newline.txt"), "no newline").unwrap();
         run_fossil(&fossil_home, &checkout, &["add", "tracked.txt"]);
         run_fossil(&fossil_home, &checkout, &["add", "no-newline.txt"]);
+        std::fs::write(checkout.join("latin.txt"), b"caf\xe9\n").unwrap();
+        run_fossil(&fossil_home, &checkout, &["add", "latin.txt"]);
         run_fossil(
             &fossil_home,
             &checkout,
             &[
                 "commit",
                 "--nosync",
+                "--no-warnings",
                 "--no-prompt",
                 "--user-override",
                 "tester",
@@ -4073,6 +4103,24 @@ mod tests {
         std::fs::write(checkout.join("tracked.txt"), "modified\n").unwrap();
 
         let head = repository.head_sha().await.unwrap();
+        let revision = format!("{head}:latin.txt");
+        let bytes = repository
+            .load_textconv_revision(revision.clone())
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"caf\xe9\n");
+        assert_eq!(
+            repository.load_revisions(vec![revision]).await.unwrap(),
+            vec![Some(bytes)]
+        );
+        let blame = repository
+            .blame_at_revision(RepoPath::new("latin.txt").unwrap(), head.parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            blame.entries.first().map(|entry| entry.range.clone()),
+            Some(0..1)
+        );
         let head_details = repository.show("HEAD".to_string()).await.unwrap();
         assert_eq!(head_details.sha.as_ref(), head.as_str());
         assert_eq!(head_details.message.as_ref(), "initial");
